@@ -2,6 +2,14 @@
 # Deploy em Railway.app ou qualquer container runtime
 FROM node:20-slim
 
+# Instalar dependências de sistema (git + python3 para compilar deps nativas)
+RUN apt-get update && apt-get install -y \
+    git \
+    python3 \
+    make \
+    g++ \
+    && rm -rf /var/lib/apt/lists/*
+
 # Diretório de trabalho
 WORKDIR /app
 
@@ -17,7 +25,7 @@ COPY index.js ./
 # Criar diretório de autenticação (será montado como volume persistente)
 RUN mkdir -p /app/.baileys_auth
 
-# Expor porta (Railway/Render atribuem via $PORT; default 3001)
+# Porta (Railway atribui via $PORT; default 3001)
 ENV WHATSAPP_SERVICE_PORT=3001
 EXPOSE 3001
 
