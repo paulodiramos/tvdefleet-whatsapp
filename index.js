@@ -17,7 +17,7 @@ const app = express();
 app.use(cors());
 app.use(express.json({ limit: '10mb' }));
 
-const PORT = process.env.WHATSAPP_SERVICE_PORT || 3001;
+const PORT = process.env.PORT || process.env.WHATSAPP_SERVICE_PORT || 3001;
 const AUTH_BASE_PATH = path.join(__dirname, '.baileys_auth');
 const logger = pino({ level: 'warn' });
 
