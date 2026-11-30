@@ -5,7 +5,7 @@
  * - Multi-parceiro (cada parceiro tem a sua sessão)
  */
 
-const { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, makeCacheableSignalKeyStore } = require('@whiskeysockets/baileys');
+const { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, makeCacheableSignalKeyStore, downloadMediaMessage } = require('@whiskeysockets/baileys');
 const express = require('express');
 const cors = require('cors');
 const QRCode = require('qrcode');
@@ -20,6 +20,42 @@ app.use(express.json({ limit: '10mb' }));
 const PORT = process.env.PORT || process.env.WHATSAPP_SERVICE_PORT || 3001;
 const AUTH_BASE_PATH = path.join(__dirname, '.baileys_auth');
 const logger = pino({ level: 'warn' });
+// Encaminhamento de mensagens recebidas para o backend TVDEFleet (ex: https://tvdefleet.com/api/whatsapp-web/incoming)
+const BACKEND_INCOMING_URL = process.env.BACKEND_INCOMING_URL || '';
+const WEBHOOK_SECRET = process.env.WHATSAPP_SERVICE_WEBHOOK_SECRET || '';
+const MEDIA_KEYS = ['imageMessage', 'documentMessage', 'documentWithCaptionMessage'];
+
+async function forwardIncoming(parceiro_id, sock, msg) {
+  if (!BACKEND_INCOMING_URL || !WEBHOOK_SECRET) return;
+  const remoteJid = msg.key.remoteJid || '';
+  if (remoteJid.endsWith('@g.us') || remoteJid === 'status@broadcast') return;
+  let media_base64 = null;
+  if (MEDIA_KEYS.some(k => msg.message[k])) {
+    try {
+      const buf = await downloadMediaMessage(msg, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
+      media_base64 = buf.toString('base64');
+    } catch (e) {
+      console.error(`[${parceiro_id}] Falha a descarregar media:`, e.message);
+    }
+  }
+  const pnJid = msg.key.senderPn || msg.key.remoteJidAlt || '';
+  const body = {
+    key: { id: msg.key.id, remoteJid, fromMe: false, senderPn: pnJid || undefined },
+    message: JSON.parse(JSON.stringify(msg.message, (k, v) => (v && v.type === 'Buffer') || v instanceof Uint8Array ? undefined : v)),
+    media_base64,
+    reply_jid: pnJid && pnJid.endsWith('@s.whatsapp.net') ? pnJid : remoteJid,
+  };
+  try {
+    const r = await fetch(`${BACKEND_INCOMING_URL.replace(/\/$/, '')}/${encodeURIComponent(parceiro_id)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-webhook-secret': WEBHOOK_SECRET },
+      body: JSON.stringify(body),
+    });
+    if (!r.ok) console.error(`[${parceiro_id}] Backend respondeu ${r.status}`);
+  } catch (e) {
+    console.error(`[${parceiro_id}] Falha a encaminhar mensagem:`, e.message);
+  }
+}
 
 // Ensure auth directory exists
 if (!fs.existsSync(AUTH_BASE_PATH)) {
@@ -209,6 +245,7 @@ async function createSession(parceiro_id) {
             const text = msg.message.conversation || 
                         msg.message.extendedTextMessage?.text || '';
             console.log(`[${parceiro_id}] Mensagem de ${from}: ${text.substring(0, 50)}`);
+            forwardIncoming(parceiro_id, sock, msg);
           }
         }
       }
@@ -513,6 +550,18 @@ app.post('/force-reset/:parceiro_id', async (req, res) => {
 // ==================== MESSAGING ====================
 
 // Send text message
+// Lista de grupos de WhatsApp da sessão (para escolher o grupo de notificações)
+app.get('/groups/:parceiro_id', async (req, res) => {
+  const sock = getSession(req.params.parceiro_id);
+  if (!sock) return res.status(503).json({ success: false, error: 'Sessão não conectada' });
+  try {
+    const grupos = await sock.groupFetchAllParticipating();
+    res.json({ success: true, grupos: Object.values(grupos).map((g) => ({ id: g.id, nome: g.subject })) });
+  } catch (e) {
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
 app.post('/send/:parceiro_id', async (req, res) => {
   const { parceiro_id } = req.params;
   const { phone, message } = req.body;
@@ -528,9 +577,9 @@ app.post('/send/:parceiro_id', async (req, res) => {
   }
   
   try {
-    // Clean phone number and format JID
-    const cleanPhone = phone.replace(/[^0-9]/g, '');
-    const jid = `${cleanPhone}@s.whatsapp.net`;
+    // Aceita número ou JID completo (ex: ...@lid para respostas automáticas)
+    const cleanPhone = phone.includes('@') ? phone.split('@')[0] : phone.replace(/[^0-9]/g, '');
+    const jid = phone.includes('@') ? phone : `${cleanPhone}@s.whatsapp.net`;
     
     const result = await sock.sendMessage(jid, { text: message });
     
@@ -557,7 +606,7 @@ app.post('/send-document/:parceiro_id', async (req, res) => {
   
   try {
     const cleanPhone = phone.replace(/[^0-9]/g, '');
-    const jid = `${cleanPhone}@s.whatsapp.net`;
+    const jid = phone.includes('@') ? phone : `${cleanPhone}@s.whatsapp.net`;  // grupos: ...@g.us
     
     // document should be base64
     const buffer = Buffer.from(document, 'base64');
