@@ -79,7 +79,23 @@ async function createSession(parceiro_id) {
 
   try {
     const { state, saveCreds } = await useMultiFileAuthState(authPath);
-    const { version } = await fetchLatestBaileysVersion();
+    // WhatsApp passou a rejeitar (405) a versão publicada pelo Baileys: usar a versão live do WhatsApp Web
+    let version;
+    try {
+      const baileys = require('@whiskeysockets/baileys');
+      if (process.env.WA_VERSION) {
+        version = process.env.WA_VERSION.split(/[.,]/).map(Number);
+      } else if (typeof baileys.fetchLatestWaWebVersion === 'function') {
+        const r = await baileys.fetchLatestWaWebVersion();
+        version = r && r.version;
+      }
+    } catch (e) {
+      console.log(`[${parceiro_id}] fetchLatestWaWebVersion falhou: ${e.message}`);
+    }
+    if (!version) {
+      version = (await fetchLatestBaileysVersion()).version;
+    }
+    console.log(`[${parceiro_id}] WA Web version: ${version.join('.')}`);
 
     const sock = makeWASocket({
       version,
