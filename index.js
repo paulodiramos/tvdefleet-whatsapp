@@ -5,7 +5,7 @@
  * - Multi-parceiro (cada parceiro tem a sua sessão)
  */
 
-const { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, makeCacheableSignalKeyStore, downloadMediaMessage } = require('@whiskeysockets/baileys');
+const { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, fetchLatestWaWebVersion, makeCacheableSignalKeyStore, downloadMediaMessage } = require('@whiskeysockets/baileys');
 const express = require('express');
 const cors = require('cors');
 const QRCode = require('qrcode');
@@ -25,10 +25,27 @@ const BACKEND_INCOMING_URL = process.env.BACKEND_INCOMING_URL || '';
 const WEBHOOK_SECRET = process.env.WHATSAPP_SERVICE_WEBHOOK_SECRET || '';
 const MEDIA_KEYS = ['imageMessage', 'documentMessage', 'documentWithCaptionMessage'];
 
+// Versão atual do WhatsApp Web (evita o erro 405 com versões antigas); as funções não lançam erro, usam isLatest
+let ultimaVersaoBoa = [2, 3000, 1057757983];
+async function escolherVersao() {
+  for (const obter of [fetchLatestWaWebVersion, fetchLatestBaileysVersion]) {
+    try {
+      const r = await obter();
+      if (r && r.isLatest && Array.isArray(r.version)) return (ultimaVersaoBoa = r.version);
+    } catch (e) {
+      console.error('Falha a obter versão do WhatsApp Web:', e.message);
+    }
+  }
+  return ultimaVersaoBoa;
+}
+
 async function forwardIncoming(parceiro_id, sock, msg) {
   if (!BACKEND_INCOMING_URL || !WEBHOOK_SECRET) return;
   const remoteJid = msg.key.remoteJid || '';
-  if (remoteJid.endsWith('@g.us') || remoteJid === 'status@broadcast') return;
+  if (remoteJid === 'status@broadcast') return;
+  const emGrupo = remoteJid.endsWith('@g.us');
+  // Grupos: só ficheiros (o backend decide se o grupo está escolhido para recibos/comprovativos)
+  if (emGrupo && !MEDIA_KEYS.some(k => msg.message[k])) return;
   let media_base64 = null;
   if (MEDIA_KEYS.some(k => msg.message[k])) {
     try {
@@ -38,9 +55,11 @@ async function forwardIncoming(parceiro_id, sock, msg) {
       console.error(`[${parceiro_id}] Falha a descarregar media:`, e.message);
     }
   }
-  const pnJid = msg.key.senderPn || msg.key.remoteJidAlt || '';
+  const pnJid = emGrupo
+    ? [msg.key.participantPn, msg.key.participantAlt, msg.key.participant].find(j => j && j.endsWith('@s.whatsapp.net')) || ''
+    : (msg.key.senderPn || msg.key.remoteJidAlt || '');
   const body = {
-    key: { id: msg.key.id, remoteJid, fromMe: false, senderPn: pnJid || undefined },
+    key: { id: msg.key.id, remoteJid, fromMe: false, senderPn: pnJid || undefined, participant: msg.key.participant || undefined },
     message: JSON.parse(JSON.stringify(msg.message, (k, v) => (v && v.type === 'Buffer') || v instanceof Uint8Array ? undefined : v)),
     media_base64,
     reply_jid: pnJid && pnJid.endsWith('@s.whatsapp.net') ? pnJid : remoteJid,
@@ -55,6 +74,63 @@ async function forwardIncoming(parceiro_id, sock, msg) {
   } catch (e) {
     console.error(`[${parceiro_id}] Falha a encaminhar mensagem:`, e.message);
   }
+}
+
+// Cópia cifrada das sessões no backend TVDEFleet (sobrevive a reinícios/republicações)
+const BACKEND_API_URL = (process.env.BACKEND_API_URL || BACKEND_INCOMING_URL.replace(/\/incoming\/?$/, '')).replace(/\/$/, '');
+const backupTimers = new Map();
+
+async function backendAuth(method, sid, body) {
+  if (!BACKEND_API_URL || !WEBHOOK_SECRET) return null;
+  try {
+    const r = await fetch(`${BACKEND_API_URL}/auth-backup${sid ? '/' + encodeURIComponent(sid) : ''}`, {
+      method, headers: { 'Content-Type': 'application/json', 'x-webhook-secret': WEBHOOK_SECRET },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    if (!r.ok) { if (r.status !== 404) console.error(`[backup] ${method} ${sid || ''} -> ${r.status}`); return null; }
+    return await r.json();
+  } catch (e) {
+    console.error(`[backup] ${method} ${sid || ''} falhou:`, e.message);
+    return null;
+  }
+}
+
+function credsOk(authPath) {
+  const f = path.join(authPath, 'creds.json');
+  return fs.existsSync(f) && fs.statSync(f).size > 1500;
+}
+
+async function guardarCopia(parceiro_id) {
+  const authPath = path.join(AUTH_BASE_PATH, `session-${parceiro_id}`);
+  if (!credsOk(authPath)) return;
+  const files = {};
+  for (const nome of fs.readdirSync(authPath)) {
+    const f = path.join(authPath, nome);
+    if (fs.statSync(f).isFile()) files[nome] = fs.readFileSync(f).toString('base64');
+  }
+  await backendAuth('PUT', parceiro_id, { files });
+}
+
+function agendarCopia(parceiro_id, ms = 10000) {
+  if (backupTimers.has(parceiro_id)) clearTimeout(backupTimers.get(parceiro_id));
+  backupTimers.set(parceiro_id, setTimeout(() => { backupTimers.delete(parceiro_id); guardarCopia(parceiro_id); }, ms));
+}
+
+async function reporCopia(parceiro_id, authPath) {
+  if (credsOk(authPath)) return true;
+  const r = await backendAuth('GET', parceiro_id);
+  if (!r || !r.files || !r.files['creds.json']) return false;
+  fs.mkdirSync(authPath, { recursive: true });
+  for (const [nome, b64] of Object.entries(r.files)) {
+    fs.writeFileSync(path.join(authPath, path.basename(nome)), Buffer.from(b64, 'base64'));
+  }
+  console.log(`[${parceiro_id}] Sessão reposta a partir da cópia (${Object.keys(r.files).length} ficheiros)`);
+  return true;
+}
+
+function apagarCopia(parceiro_id) {
+  if (backupTimers.has(parceiro_id)) { clearTimeout(backupTimers.get(parceiro_id)); backupTimers.delete(parceiro_id); }
+  backendAuth('DELETE', parceiro_id);
 }
 
 // Ensure auth directory exists
@@ -78,24 +154,9 @@ async function createSession(parceiro_id) {
   }
 
   try {
+    await reporCopia(parceiro_id, authPath);
     const { state, saveCreds } = await useMultiFileAuthState(authPath);
-    // WhatsApp passou a rejeitar (405) a versão publicada pelo Baileys: usar a versão live do WhatsApp Web
-    let version;
-    try {
-      const baileys = require('@whiskeysockets/baileys');
-      if (process.env.WA_VERSION) {
-        version = process.env.WA_VERSION.split(/[.,]/).map(Number);
-      } else if (typeof baileys.fetchLatestWaWebVersion === 'function') {
-        const r = await baileys.fetchLatestWaWebVersion();
-        version = r && r.version;
-      }
-    } catch (e) {
-      console.log(`[${parceiro_id}] fetchLatestWaWebVersion falhou: ${e.message}`);
-    }
-    if (!version) {
-      version = (await fetchLatestBaileysVersion()).version;
-    }
-    console.log(`[${parceiro_id}] WA Web version: ${version.join('.')}`);
+    const version = await escolherVersao();
 
     const sock = makeWASocket({
       version,
@@ -170,6 +231,7 @@ async function createSession(parceiro_id) {
           try {
             fs.rmSync(authPath, { recursive: true, force: true });
           } catch (e) {}
+          apagarCopia(parceiro_id);
           
           // Clear status - user must manually click "Conectar" again
           sessionStatus.set(parceiro_id, {
@@ -246,11 +308,12 @@ async function createSession(parceiro_id) {
           lastActivity: new Date().toISOString()
         });
         console.log(`[${parceiro_id}] Conectado! Utilizador: ${user?.name || user?.id}`);
+        agendarCopia(parceiro_id, 3000);
       }
     });
 
     // Save credentials on update
-    sock.ev.on('creds.update', saveCreds);
+    sock.ev.on('creds.update', async () => { await saveCreds(); agendarCopia(parceiro_id); });
 
     // Message handler (for future use)
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
@@ -463,6 +526,7 @@ app.post('/logout/:parceiro_id', async (req, res) => {
     if (fs.existsSync(authPath)) {
       fs.rmSync(authPath, { recursive: true, force: true });
     }
+    apagarCopia(parceiro_id);
     
     sessionStatus.set(parceiro_id, {
       connected: false,
@@ -537,6 +601,7 @@ app.post('/force-reset/:parceiro_id', async (req, res) => {
     if (fs.existsSync(authPath)) {
       fs.rmSync(authPath, { recursive: true, force: true });
     }
+    apagarCopia(parceiro_id);
     
     sessionStatus.delete(parceiro_id);
     
@@ -572,7 +637,7 @@ app.get('/groups/:parceiro_id', async (req, res) => {
   if (!sock) return res.status(503).json({ success: false, error: 'Sessão não conectada' });
   try {
     const grupos = await sock.groupFetchAllParticipating();
-    res.json({ success: true, grupos: Object.values(grupos).map((g) => ({ id: g.id, nome: g.subject })) });
+    res.json({ success: true, grupos: Object.values(grupos).map((g) => ({ id: g.id, nome: g.subject, participantes: (g.participants || []).length || g.size || null })) });
   } catch (e) {
     res.status(500).json({ success: false, error: e.message });
   }
@@ -692,4 +757,24 @@ app.listen(PORT, '0.0.0.0', () => {
   console.log(`WhatsApp Service v2 (Baileys) running on port ${PORT}`);
   console.log(`Auth path: ${AUTH_BASE_PATH}`);
   console.log('Ready to accept connections. No Chromium needed!');
+  restaurarSessoes();
 });
+
+// Ao arrancar: religa todas as sessões autenticadas (ficheiros locais + cópias no backend), sem novo QR
+async function restaurarSessoes() {
+  const locais = fs.readdirSync(AUTH_BASE_PATH).filter(n => n.startsWith('session-')).map(n => n.slice(8));
+  const copias = ((await backendAuth('GET')) || {}).sids || [];
+  const todas = [...new Set([...locais, ...copias])];
+  for (const sid of todas) {
+    const authPath = path.join(AUTH_BASE_PATH, `session-${sid}`);
+    if (!sessions.has(sid) && (await reporCopia(sid, authPath))) {
+      console.log(`[${sid}] A religar sessão guardada...`);
+      await createSession(sid);
+      await new Promise(r => setTimeout(r, 1500));
+    }
+  }
+  console.log(`Restauro concluído: ${todas.length} sessão(ões) verificadas`);
+}
+
+// Cópia periódica (chaves de sinal mudam sem creds.update)
+setInterval(() => { for (const [sid, st] of sessionStatus.entries()) if (st.connected) guardarCopia(sid); }, 15 * 60 * 1000);
