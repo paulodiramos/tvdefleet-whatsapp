@@ -39,30 +39,142 @@ async function escolherVersao() {
   return ultimaVersaoBoa;
 }
 
-async function forwardIncoming(parceiro_id, sock, msg) {
-  if (!BACKEND_INCOMING_URL || !WEBHOOK_SECRET) return;
+// ==================== HISTÓRICO DE GRUPOS ====================
+// Âncora = mensagem mais recente vista em cada grupo (precisa-se de uma para pedir o histórico ao telemóvel)
+const ANCORAS_FILE = path.join(AUTH_BASE_PATH, 'ancoras-grupos.json');
+let ancoras = {};  // sid -> { grupoJid: { key, ts } }
+try { ancoras = JSON.parse(fs.readFileSync(ANCORAS_FILE, 'utf8')); } catch (e) { ancoras = {}; }
+let ancorasTimer = null;
+const recentes = new Map();  // `${sid}|${grupo}` -> últimas mensagens com ficheiro vistas em direto
+const esperaHistorico = new Map();  // `${sid}|${grupo}` -> callback
+const importacoesAtivas = new Set();
+
+const tsMsg = (m) => Number(m.messageTimestamp?.toString?.() ?? m.messageTimestamp ?? 0);
+const temFicheiro = (m) => !!m.message && MEDIA_KEYS.some(k => m.message[k]);
+
+function guardarAncora(sid, m) {
+  const g = m.key?.remoteJid || '';
+  if (!g.endsWith('@g.us') || !m.key.id) return;
+  const ts = tsMsg(m);
+  const atual = ancoras[sid]?.[g];
+  if (!atual || ts >= atual.ts) {
+    ancoras[sid] = ancoras[sid] || {};
+    ancoras[sid][g] = { key: { remoteJid: g, id: m.key.id, fromMe: !!m.key.fromMe, participant: m.key.participant }, ts };
+    if (!ancorasTimer) ancorasTimer = setTimeout(() => {
+      ancorasTimer = null;
+      try { fs.writeFileSync(ANCORAS_FILE, JSON.stringify(ancoras)); } catch (e) {}
+    }, 5000);
+  }
+  if (temFicheiro(m)) {
+    const k = `${sid}|${g}`;
+    const lista = recentes.get(k) || [];
+    lista.push(m);
+    recentes.set(k, lista.slice(-300));
+  }
+}
+
+function receberHistorico(sid, messages) {
+  const porGrupo = {};
+  for (const m of messages || []) {
+    guardarAncora(sid, m);
+    const g = m.key?.remoteJid || '';
+    if (g.endsWith('@g.us')) (porGrupo[g] = porGrupo[g] || []).push(m);
+  }
+  for (const [g, msgs] of Object.entries(porGrupo)) {
+    const cb = esperaHistorico.get(`${sid}|${g}`);
+    if (cb) cb(msgs);
+  }
+}
+
+async function pedirHistorico(sid, sock, grupo, desdeMs) {
+  const anc = ancoras[sid]?.[grupo];
+  if (!anc) throw new Error('SEM_ANCORA');
+  const k = `${sid}|${grupo}`;
+  const vistas = new Map();
+  for (const m of recentes.get(k) || []) vistas.set(m.key.id, m);
+  let maisAntiga = anc;
+  for (let volta = 0; volta < 30 && maisAntiga.ts * 1000 >= desdeMs; volta++) {
+    const chegou = new Promise((resolve) => {
+      const t = setTimeout(() => { esperaHistorico.delete(k); resolve([]); }, 30000);
+      esperaHistorico.set(k, (msgs) => { clearTimeout(t); esperaHistorico.delete(k); resolve(msgs); });
+    });
+    await sock.fetchMessageHistory(50, maisAntiga.key, maisAntiga.ts * 1000);
+    const msgs = await chegou;
+    let novas = 0;
+    for (const m of msgs) if (m.key?.id && !vistas.has(m.key.id)) { vistas.set(m.key.id, m); novas++; }
+    if (!novas) break;
+    const antiga = msgs.reduce((a, m) => (tsMsg(m) < tsMsg(a) ? m : a));
+    maisAntiga = { key: antiga.key, ts: tsMsg(antiga) };
+  }
+  return [...vistas.values()].filter(m => !m.key.fromMe && temFicheiro(m) && tsMsg(m) * 1000 >= desdeMs)
+    .sort((a, b) => tsMsg(a) - tsMsg(b));
+}
+
+async function importarHistorico(sid, sock, grupo, desdeMs, importacao_id) {
+  const resumo = { ficheiros: 0, falhados: [], erro: null };
+  try {
+    const msgs = await pedirHistorico(sid, sock, grupo, desdeMs);
+    resumo.ficheiros = msgs.length;
+    for (const m of msgs) {
+      const r = await forwardIncoming(sid, sock, m, { importacao_id, messageTimestamp: tsMsg(m) });
+      if (!r.ok) {
+        const pn = await jidParticipante(sock, m.key);
+        resumo.falhados.push({ nome: m.pushName || '', numero: pn.split('@')[0], data: new Date(tsMsg(m) * 1000).toISOString() });
+      }
+    }
+  } catch (e) {
+    resumo.erro = e.message === 'SEM_ANCORA' ? 'Ainda não há nenhuma mensagem deste grupo no serviço' : e.message;
+    console.error(`[${sid}] Importação ${importacao_id} falhou:`, e.message);
+  }
+  if (BACKEND_API_URL && WEBHOOK_SECRET) {
+    try {
+      await fetch(`${BACKEND_API_URL}/import-job/${encodeURIComponent(importacao_id)}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json', 'x-webhook-secret': WEBHOOK_SECRET },
+        body: JSON.stringify(resumo),
+      });
+    } catch (e) { console.error(`[${sid}] Falha a enviar resumo da importação:`, e.message); }
+  }
+}
+
+// Número (JID @s.whatsapp.net) de quem enviou num grupo; resolve LID → número quando o WhatsApp só dá o LID
+async function jidParticipante(sock, key) {
+  const pn = [key.participantPn, key.participantAlt, key.participant].find(j => j && j.endsWith('@s.whatsapp.net'));
+  if (pn) return pn;
+  if (key.participant && key.participant.endsWith('@lid')) {
+    try {
+      const r = await sock.signalRepository?.lidMapping?.getPNForLID(key.participant);
+      if (r) return String(r).replace(/:\d+@/, '@');
+    } catch (e) {}
+  }
+  return '';
+}
+
+// Devolve { ok } — ok=false quando o ficheiro não pôde ser descarregado ou o backend não o recebeu
+async function forwardIncoming(parceiro_id, sock, msg, extra = {}) {
+  if (!BACKEND_INCOMING_URL || !WEBHOOK_SECRET) return { ok: false };
   const remoteJid = msg.key.remoteJid || '';
-  if (remoteJid === 'status@broadcast') return;
+  if (remoteJid === 'status@broadcast') return { ok: true };
   const emGrupo = remoteJid.endsWith('@g.us');
   // Grupos: só ficheiros (o backend decide se o grupo está escolhido para recibos/comprovativos)
-  if (emGrupo && !MEDIA_KEYS.some(k => msg.message[k])) return;
+  if (emGrupo && !temFicheiro(msg)) return { ok: true };
   let media_base64 = null;
-  if (MEDIA_KEYS.some(k => msg.message[k])) {
+  if (temFicheiro(msg)) {
     try {
+      // reuploadRequest: se o ficheiro já expirou nos servidores, pede ao telemóvel para o reenviar
       const buf = await downloadMediaMessage(msg, 'buffer', {}, { logger, reuploadRequest: sock.updateMediaMessage });
       media_base64 = buf.toString('base64');
     } catch (e) {
       console.error(`[${parceiro_id}] Falha a descarregar media:`, e.message);
+      if (extra.importacao_id) return { ok: false };
     }
   }
-  const pnJid = emGrupo
-    ? [msg.key.participantPn, msg.key.participantAlt, msg.key.participant].find(j => j && j.endsWith('@s.whatsapp.net')) || ''
-    : (msg.key.senderPn || msg.key.remoteJidAlt || '');
+  const pnJid = emGrupo ? await jidParticipante(sock, msg.key) : (msg.key.senderPn || msg.key.remoteJidAlt || '');
   const body = {
     key: { id: msg.key.id, remoteJid, fromMe: false, senderPn: pnJid || undefined, participant: msg.key.participant || undefined },
     message: JSON.parse(JSON.stringify(msg.message, (k, v) => (v && v.type === 'Buffer') || v instanceof Uint8Array ? undefined : v)),
     media_base64,
     reply_jid: pnJid && pnJid.endsWith('@s.whatsapp.net') ? pnJid : remoteJid,
+    ...extra,
   };
   try {
     const r = await fetch(`${BACKEND_INCOMING_URL.replace(/\/$/, '')}/${encodeURIComponent(parceiro_id)}`, {
@@ -71,8 +183,10 @@ async function forwardIncoming(parceiro_id, sock, msg) {
       body: JSON.stringify(body),
     });
     if (!r.ok) console.error(`[${parceiro_id}] Backend respondeu ${r.status}`);
+    return { ok: r.ok };
   } catch (e) {
     console.error(`[${parceiro_id}] Falha a encaminhar mensagem:`, e.message);
+    return { ok: false };
   }
 }
 
@@ -315,8 +429,12 @@ async function createSession(parceiro_id) {
     // Save credentials on update
     sock.ev.on('creds.update', async () => { await saveCreds(); agendarCopia(parceiro_id); });
 
+    // Histórico (sincronização inicial e pedidos de "Importar desde…")
+    sock.ev.on('messaging-history.set', ({ messages }) => receberHistorico(parceiro_id, messages));
+
     // Message handler (for future use)
     sock.ev.on('messages.upsert', async ({ messages, type }) => {
+      for (const m of messages) guardarAncora(parceiro_id, m);
       if (type === 'notify') {
         for (const msg of messages) {
           if (!msg.key.fromMe && msg.message) {
@@ -641,6 +759,23 @@ app.get('/groups/:parceiro_id', async (req, res) => {
   } catch (e) {
     res.status(500).json({ success: false, error: e.message });
   }
+});
+
+// Importar ficheiros de um grupo desde uma data (responde já; o resumo vai para o backend no fim)
+app.post('/import-history/:parceiro_id', (req, res) => {
+  const { parceiro_id } = req.params;
+  const { grupo, desde_ms, importacao_id } = req.body || {};
+  const sock = getSession(parceiro_id);
+  if (!sock || !getStatus(parceiro_id).connected) return res.status(503).json({ success: false, error: 'WhatsApp não está ligado' });
+  if (!grupo || !grupo.endsWith('@g.us') || !importacao_id) return res.status(400).json({ success: false, error: 'Pedido inválido' });
+  if (!ancoras[parceiro_id]?.[grupo]) {
+    return res.status(409).json({ success: false, error: 'Ainda não há nenhuma mensagem deste grupo no serviço. Escreva qualquer mensagem no grupo (pode apagá-la depois) e tente de novo.' });
+  }
+  const k = `${parceiro_id}|${grupo}`;
+  if (importacoesAtivas.has(k)) return res.status(409).json({ success: false, error: 'Já está a decorrer uma importação deste grupo' });
+  importacoesAtivas.add(k);
+  importarHistorico(parceiro_id, sock, grupo, Number(desde_ms) || 0, importacao_id).finally(() => importacoesAtivas.delete(k));
+  res.status(202).json({ success: true });
 });
 
 app.post('/send/:parceiro_id', async (req, res) => {
