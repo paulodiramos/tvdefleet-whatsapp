@@ -54,7 +54,7 @@ const temFicheiro = (m) => !!m.message && MEDIA_KEYS.some(k => m.message[k]);
 
 function guardarAncora(sid, m) {
   const g = m.key?.remoteJid || '';
-  if (!g.endsWith('@g.us') || !m.key.id) return;
+  if (!(g.endsWith('@g.us') || g.endsWith('@s.whatsapp.net') || g.endsWith('@lid')) || !m.key?.id) return;
   const ts = tsMsg(m);
   const atual = ancoras[sid]?.[g];
   if (!atual || ts >= atual.ts) {
@@ -78,7 +78,7 @@ function receberHistorico(sid, messages) {
   for (const m of messages || []) {
     guardarAncora(sid, m);
     const g = m.key?.remoteJid || '';
-    if (g.endsWith('@g.us')) (porGrupo[g] = porGrupo[g] || []).push(m);
+    if (g && g !== 'status@broadcast') (porGrupo[g] = porGrupo[g] || []).push(m);
   }
   for (const [g, msgs] of Object.entries(porGrupo)) {
     const cb = esperaHistorico.get(`${sid}|${g}`);
@@ -110,21 +110,25 @@ async function pedirHistorico(sid, sock, grupo, desdeMs) {
     .sort((a, b) => tsMsg(a) - tsMsg(b));
 }
 
-async function importarHistorico(sid, sock, grupo, desdeMs, importacao_id) {
+// chats: lista de conversas (grupos ou privadas); com várias, as que não têm âncora são ignoradas
+async function importarHistorico(sid, sock, chats, desdeMs, importacao_id) {
   const resumo = { ficheiros: 0, falhados: [], erro: null };
-  try {
-    const msgs = await pedirHistorico(sid, sock, grupo, desdeMs);
-    resumo.ficheiros = msgs.length;
-    for (const m of msgs) {
-      const r = await forwardIncoming(sid, sock, m, { importacao_id, messageTimestamp: tsMsg(m) });
-      if (!r.ok) {
-        const pn = await jidParticipante(sock, m.key);
-        resumo.falhados.push({ nome: m.pushName || '', numero: pn.split('@')[0], data: new Date(tsMsg(m) * 1000).toISOString() });
+  for (const chat of chats) {
+    try {
+      const msgs = await pedirHistorico(sid, sock, chat, desdeMs);
+      resumo.ficheiros += msgs.length;
+      for (const m of msgs) {
+        const r = await forwardIncoming(sid, sock, m, { importacao_id, messageTimestamp: tsMsg(m) });
+        if (!r.ok) {
+          const pn = chat.endsWith('@g.us') ? await jidParticipante(sock, m.key) : await jidPrivado(sock, m.key);
+          resumo.falhados.push({ nome: m.pushName || '', numero: (pn || '').split('@')[0], data: new Date(tsMsg(m) * 1000).toISOString() });
+        }
       }
+    } catch (e) {
+      if (chats.length > 1) { if (e.message !== 'SEM_ANCORA') console.error(`[${sid}] Verificação ${importacao_id}: ${chat} falhou:`, e.message); continue; }
+      resumo.erro = e.message === 'SEM_ANCORA' ? 'Ainda não há nenhuma mensagem deste grupo no serviço' : e.message;
+      console.error(`[${sid}] Importação ${importacao_id} falhou (${chat}):`, e.message);
     }
-  } catch (e) {
-    resumo.erro = e.message === 'SEM_ANCORA' ? 'Ainda não há nenhuma mensagem deste grupo no serviço' : e.message;
-    console.error(`[${sid}] Importação ${importacao_id} falhou:`, e.message);
   }
   if (BACKEND_API_URL && WEBHOOK_SECRET) {
     try {
@@ -143,6 +147,19 @@ async function jidParticipante(sock, key) {
   if (key.participant && key.participant.endsWith('@lid')) {
     try {
       const r = await sock.signalRepository?.lidMapping?.getPNForLID(key.participant);
+      if (r) return String(r).replace(/:\d+@/, '@');
+    } catch (e) {}
+  }
+  return '';
+}
+
+// Número de quem escreveu numa conversa privada; resolve LID → número
+async function jidPrivado(sock, key) {
+  const pn = [key.senderPn, key.remoteJidAlt, key.remoteJid].find(j => j && j.endsWith('@s.whatsapp.net'));
+  if (pn) return pn;
+  if ((key.remoteJid || '').endsWith('@lid')) {
+    try {
+      const r = await sock.signalRepository?.lidMapping?.getPNForLID(key.remoteJid);
       if (r) return String(r).replace(/:\d+@/, '@');
     } catch (e) {}
   }
@@ -168,7 +185,7 @@ async function forwardIncoming(parceiro_id, sock, msg, extra = {}) {
       if (extra.importacao_id) return { ok: false };
     }
   }
-  const pnJid = emGrupo ? await jidParticipante(sock, msg.key) : (msg.key.senderPn || msg.key.remoteJidAlt || '');
+  const pnJid = emGrupo ? await jidParticipante(sock, msg.key) : await jidPrivado(sock, msg.key);
   const body = {
     key: { id: msg.key.id, remoteJid, fromMe: false, senderPn: pnJid || undefined, participant: msg.key.participant || undefined },
     message: JSON.parse(JSON.stringify(msg.message, (k, v) => (v && v.type === 'Buffer') || v instanceof Uint8Array ? undefined : v)),
@@ -774,8 +791,28 @@ app.post('/import-history/:parceiro_id', (req, res) => {
   const k = `${parceiro_id}|${grupo}`;
   if (importacoesAtivas.has(k)) return res.status(409).json({ success: false, error: 'Já está a decorrer uma importação deste grupo' });
   importacoesAtivas.add(k);
-  importarHistorico(parceiro_id, sock, grupo, Number(desde_ms) || 0, importacao_id).finally(() => importacoesAtivas.delete(k));
+  importarHistorico(parceiro_id, sock, [grupo], Number(desde_ms) || 0, importacao_id).finally(() => importacoesAtivas.delete(k));
   res.status(202).json({ success: true });
+});
+
+// Verificar as últimas horas: conversas privadas com atividade desde desde_ms + grupos indicados (o backend nunca duplica)
+app.post('/import-recent/:parceiro_id', (req, res) => {
+  const { parceiro_id } = req.params;
+  const { desde_ms, importacao_id, grupos } = req.body || {};
+  const sock = getSession(parceiro_id);
+  if (!sock || !getStatus(parceiro_id).connected) return res.status(503).json({ success: false, error: 'WhatsApp não está ligado' });
+  const desde = Number(desde_ms) || 0;
+  if (!importacao_id || !desde) return res.status(400).json({ success: false, error: 'Pedido inválido' });
+  const k = `${parceiro_id}|recentes`;
+  if (importacoesAtivas.has(k)) return res.status(409).json({ success: false, error: 'Já está a decorrer uma verificação' });
+  const anc = ancoras[parceiro_id] || {};
+  const escolhidos = new Set((grupos || []).filter(g => typeof g === 'string' && g.endsWith('@g.us')));
+  const chats = Object.entries(anc)
+    .filter(([jid, a]) => a.ts * 1000 >= desde && (!jid.endsWith('@g.us') || escolhidos.has(jid)))
+    .map(([jid]) => jid);
+  importacoesAtivas.add(k);
+  importarHistorico(parceiro_id, sock, chats, desde, importacao_id).finally(() => importacoesAtivas.delete(k));
+  res.status(202).json({ success: true, conversas: chats.length });
 });
 
 app.post('/send/:parceiro_id', async (req, res) => {
